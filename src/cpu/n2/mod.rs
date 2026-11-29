@@ -97,7 +97,7 @@ fn source_root() -> Result<PathBuf, String> {
     }
 }
 
-fn java_tool(name: &str) -> PathBuf {
+pub(super) fn java_tool(name: &str) -> PathBuf {
     let executable = format!("{name}{}", env::consts::EXE_SUFFIX);
     env::var_os("JAVA_HOME").map_or_else(
         || PathBuf::from(&executable),

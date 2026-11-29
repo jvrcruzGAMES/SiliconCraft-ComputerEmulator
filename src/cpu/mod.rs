@@ -4,6 +4,8 @@ pub mod project;
 pub mod instruction;
 pub mod assembler;
 pub mod binary;
+mod romfs;
+mod game;
 pub mod peripheral;
 pub mod network;
 mod heap;
@@ -76,6 +78,8 @@ const INSTRUCTIONS: &[&str] = &[
     "NRESPONDT", "NREADY", "NUTF8", "GALLOC",
     "INAXIS", "GFXSEL", "GFXSTAT", "GPUCLR", "GPURECT", "GPULINE",
     "GPUCIRC", "GPUTRI", "GPUVRAM", "GPUBLIT", "GPUSWAP", "GPUSYNC",
+    "RFSCOUNT", "RFSOPEN", "RFSSIZE", "RFSNAME", "RFSREAD",
+    "GSPRITE", "G2D", "G3D", "GMATH", "GFRAME",
     "HLT", "ORG", "DB", "DW", "DL", "INCBIN"
 ];
 
@@ -100,8 +104,6 @@ pub struct VirtualCpu {
 
     pub timer_hz: i32,
     pub last_timer_nanos: u128,
-    pub timer_interval_cycles: u64,
-    pub last_timer_cycle: u64,
     pub sleep_ticks_remaining: i32,
 
     key_buffer: VecDeque<i32>,
@@ -122,6 +124,7 @@ pub struct VirtualCpu {
     pub rom: Vec<String>,
     pub program: Vec<String>,
     binary_image: Option<binary::Image>,
+    game_engine: Option<game::Engine>,
     pub compiled_program: Vec<CompiledInstruction>,
     pub labels: HashMap<String, usize>,
     pub data_labels: HashMap<String, usize>,
@@ -159,8 +162,6 @@ impl VirtualCpu {
 
             timer_hz: 0,
             last_timer_nanos: 0,
-            timer_interval_cycles: 0,
-            last_timer_cycle: 0,
             sleep_ticks_remaining: 0,
 
             key_buffer: VecDeque::new(),
@@ -181,6 +182,7 @@ impl VirtualCpu {
             rom: Vec::new(),
             program: Vec::new(),
             binary_image: None,
+            game_engine: None,
             compiled_program: Vec::new(),
             labels: HashMap::new(),
             data_labels: HashMap::new(),
@@ -205,6 +207,7 @@ impl VirtualCpu {
     }
 
     fn install_program(&mut self, program: Vec<String>, image: Option<binary::Image>) {
+        self.game_engine = None;
         self.program = program;
         self.binary_image = image;
         self.preprocess_labels();
@@ -379,6 +382,7 @@ impl VirtualCpu {
     }
 
     pub fn reset(&mut self) {
+        self.game_engine = None;
         self.pc = 0;
         self.reg_a = 0;
         self.reg_b = 0;
@@ -395,7 +399,6 @@ impl VirtualCpu {
         self.in_interrupt_handler = false;
         self.sleep_ticks_remaining = 0;
         self.timer_hz = 0;
-        self.timer_interval_cycles = 0;
         self.pad_states = [0; 4];
         self.pad_axes = [[0; 6]; 4];
         self.key_buffer.clear();
@@ -427,6 +430,7 @@ impl VirtualCpu {
     }
 
     pub fn power_off(&mut self) {
+        self.game_engine = None;
         self.flush_line_buffer();
         self.state = State::Off;
         self.gpu.discard_commands();
@@ -564,8 +568,6 @@ impl VirtualCpu {
     pub fn set_timer_hz(&mut self, hz: i32) {
         self.timer_hz = hz.max(0);
         self.last_timer_nanos = self.start_time.elapsed().as_nanos();
-        self.last_timer_cycle = self.cycles;
-        self.timer_interval_cycles = if hz > 0 { (1000 / hz).max(1) as u64 } else { 0 };
     }
 
     pub fn check_timer_trigger(&mut self) {
@@ -574,11 +576,8 @@ impl VirtualCpu {
         }
         let now = self.start_time.elapsed().as_nanos();
         let interval_nanos = 1_000_000_000u128 / (self.timer_hz as u128);
-        if (now - self.last_timer_nanos >= interval_nanos)
-            || (self.timer_interval_cycles > 0 && self.cycles - self.last_timer_cycle >= self.timer_interval_cycles)
-        {
+        if now - self.last_timer_nanos >= interval_nanos {
             self.last_timer_nanos = now;
-            self.last_timer_cycle = self.cycles;
             self.queue_timer_interrupt();
         }
     }
@@ -1170,11 +1169,183 @@ impl VirtualCpu {
         Ok(())
     }
 
+    fn exec_romfs(&mut self, opcode: Opcode, args: &str) -> Result<(), String> {
+        let parts = Assembler::split_args(args, usize::MAX);
+        let arity = match opcode {
+            Opcode::RFSCOUNT => 1..=1,
+            Opcode::RFSOPEN | Opcode::RFSSIZE => 2..=2,
+            Opcode::RFSNAME => 4..=4,
+            Opcode::RFSREAD => 5..=6,
+            _ => unreachable!(),
+        };
+        if !arity.contains(&parts.len()) {
+            return Err(format!("Invalid {opcode:?} operand count"));
+        }
+        let romfs = self.binary_image.as_ref().map(|image| &image.romfs);
+        let value = |i: usize| self.resolve_value(&parts[i]);
+        let result = match opcode {
+            Opcode::RFSCOUNT => romfs.map_or(0, romfs::RomFs::count),
+            Opcode::RFSOPEN => {
+                let path = self.read_guest_string(value(1)?, 1024)?;
+                romfs.map_or(-1, |fs| fs.open(&path))
+            }
+            Opcode::RFSSIZE => {
+                let handle = value(1)?;
+                romfs.and_then(|fs| fs.data(handle)).map_or(-1, |bytes| bytes.len() as i32)
+            }
+            Opcode::RFSNAME => {
+                let (ptr, index, capacity) = (value(1)?, value(2)?, value(3)?);
+                let name = romfs.and_then(|fs| fs.name(index));
+                match name {
+                    Some(name) if capacity == 0 => name.encode_utf16().count() as i32,
+                    Some(name) => {
+                        let range = self.guest_range(ptr, capacity)?;
+                        let cells = &mut self.ram.as_mut_slice()[range];
+                        let count = name.encode_utf16().zip(0..cells.len() - 1).map(|(ch, i)| {
+                            cells[i] = i32::from(ch);
+                        }).count();
+                        cells[count] = 0;
+                        count as i32
+                    }
+                    None => {
+                        if capacity > 0 {
+                            let range = self.guest_range(ptr, capacity)?;
+                            self.ram.as_mut_slice()[range.start] = 0;
+                        }
+                        -1
+                    }
+                }
+            }
+            Opcode::RFSREAD => {
+                let (ptr, handle, offset, count) = (value(1)?, value(2)?, value(3)?, value(4)?);
+                let packed = parts.len() == 6 && value(5)? != 0;
+                match romfs.and_then(|fs| fs.data(handle)) {
+                    Some(bytes) if offset >= 0 && count >= 0 => {
+                        let bytes = bytes.get(offset as usize..).unwrap_or_default();
+                        let len = bytes.len().min(count as usize);
+                        if len != 0 {
+                            let width = if packed { 4 } else { 1 };
+                            let range = self.guest_range(ptr, len.div_ceil(width) as i32)?;
+                            for (cell, chunk) in self.ram.as_mut_slice()[range].iter_mut().zip(bytes[..len].chunks(width)) {
+                                let mut word = [0; 4];
+                                word[..chunk.len()].copy_from_slice(chunk);
+                                *cell = i32::from_le_bytes(word);
+                            }
+                        }
+                        len as i32
+                    }
+                    _ => -1,
+                }
+            }
+            _ => unreachable!(),
+        };
+        self.set_destination(&parts[0], result)?;
+        self.flag_z = if opcode == Opcode::RFSOPEN { result < 0 } else { result <= 0 };
+        self.flag_s = result < 0;
+        Ok(())
+    }
+
+    fn exec_game(&mut self, opcode: Opcode, args: &str) -> Result<(), String> {
+        // Arity of each upstream subcommand, excluding destination and subcommand.
+        let arities: &[usize] = match opcode {
+            Opcode::GSPRITE => &[1, 3, 3, 9, 2, 1, 0],
+            Opcode::G2D => &[6, 6, 1, 3, 3, 5, 6, 2, 2, 1, 1, 2, 2, 4, 1, 0, 2],
+            Opcode::G3D => &[5, 3, 4, 4, 4, 3, 1, 3, 3, 3, 2, 5, 1, 2, 0],
+            Opcode::GMATH => &[1, 1, 2, 4, 3, 3, 1],
+            Opcode::GFRAME => &[1, 1, 5, 5, 5, 5, 0, 0, 0],
+            _ => unreachable!(),
+        };
+        let parts = Assembler::split_args(args, usize::MAX);
+        if parts.len() < if opcode == Opcode::GMATH { 3 } else { 2 } {
+            return Err(format!("{opcode:?} requires a destination and subcommand"));
+        }
+        let op = self.resolve_value(&parts[1])?;
+        let Some(&arity) = arities.get(op as usize) else {
+            return self.write_game_result(&parts[0], if matches!(opcode, Opcode::GMATH | Opcode::GFRAME) { 0 } else { -1 });
+        };
+        if parts.len() < arity + 2 {
+            return Err(format!("{opcode:?} subcommand {op} requires {arity} arguments"));
+        }
+        let mut values = [0; 9];
+        for (value, token) in values.iter_mut().zip(&parts[2..2 + arity]) {
+            *value = self.resolve_value(token)?;
+        }
+        if opcode == Opcode::GMATH {
+            return self.write_game_result(&parts[0], game::math(op, values[..4].try_into().unwrap()));
+        }
+
+        use std::borrow::Cow;
+        let mut payload: Cow<'_, [u8]> = Cow::Borrowed(&[]);
+        match (opcode, op) {
+            (Opcode::GSPRITE, 0) | (Opcode::G3D, 1) => {
+                let Some(asset) = self.binary_image.as_ref().and_then(|image| image.romfs.data(values[0])) else {
+                    return self.write_game_result(&parts[0], -1);
+                };
+                payload = Cow::Borrowed(asset);
+            }
+            (Opcode::GSPRITE, 1) => {
+                let [ptr, width, height, ..] = values;
+                if !(1..=2048).contains(&width) || !(1..=2048).contains(&height) {
+                    return self.write_game_result(&parts[0], -1);
+                }
+                let Ok(range) = self.guest_range(ptr, width * height) else {
+                    return self.write_game_result(&parts[0], -1);
+                };
+                payload = Cow::Owned(self.ram.as_slice()[range].iter().flat_map(|word| word.to_le_bytes()).collect());
+            }
+            (Opcode::G2D, 0 | 1 | 7 | 12 | 16) | (Opcode::GFRAME, 5) => {
+                let (ptr, limit) = match (opcode, op) {
+                    (Opcode::G2D, 0 | 1) => (values[5], 256),
+                    (Opcode::G2D, 7 | 12) => (values[1], 256),
+                    (Opcode::G2D, 16) => (values[0], 256),
+                    _ => (values[2], 512),
+                };
+                if ptr != 0 {
+                    payload = Cow::Owned(self.read_guest_string(ptr, limit)?.into_bytes());
+                }
+            }
+            _ => {}
+        }
+        let kind = match opcode {
+            Opcode::GSPRITE => 0,
+            Opcode::G2D => 1,
+            Opcode::G3D => 2,
+            _ => 3,
+        };
+        if self.game_engine.is_none() {
+            self.game_engine = Some(game::Engine::start()?);
+        }
+        let (result, frame) = self.game_engine.as_mut().unwrap().invoke(kind, op as u8, &values, &payload)?;
+        if let Some(frame) = frame {
+            self.framebuffer.set_mode(1);
+            self.gpu.front.set_mode(1);
+            if self.gpu.selected() {
+                use crate::hardware::framebuffer::{FB_WIDTH, FB_HEIGHT};
+                self.gpu.submit(GpuCommand::RamBlit([0, 0, FB_WIDTH as i32, FB_HEIGHT as i32], frame));
+                self.gpu.submit(GpuCommand::Swap);
+                self.gpu.flush();
+            } else {
+                self.framebuffer.replace_pixels(&frame);
+            }
+        }
+        self.write_game_result(&parts[0], result)
+    }
+
+    fn write_game_result(&mut self, dest: &str, result: i32) -> Result<(), String> {
+        self.set_destination(dest, result)?;
+        self.update_flags(result);
+        Ok(())
+    }
+
     fn exec_op(&mut self, ci: &CompiledInstruction, line_num: usize) -> Result<(), String> {
         if let Some(output) = self.binary_image.as_ref().and_then(|image| image.outputs.get(&line_num)).cloned() {
             return self.exec_binary_output(ci, output);
         }
         match ci.opcode {
+            Opcode::RFSCOUNT | Opcode::RFSOPEN | Opcode::RFSSIZE | Opcode::RFSNAME | Opcode::RFSREAD =>
+                self.exec_romfs(ci.opcode, &ci.raw_args),
+            Opcode::GSPRITE | Opcode::G2D | Opcode::G3D | Opcode::GMATH | Opcode::GFRAME =>
+                self.exec_game(ci.opcode, &ci.raw_args),
             Opcode::NOP => Ok(()),
             Opcode::HLT => {
                 self.state = State::Halted;

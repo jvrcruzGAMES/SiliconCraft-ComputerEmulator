@@ -74,14 +74,17 @@ jobs:
         run: |
           mkdir package
           cp "target/release/$BINARY" README.md package/
-          tar -czf "$ASSET" -C package "$BINARY" README.md
+          cp src/cpu/game/LICENSE package/SiliconCraft-game-engine-LICENSE.txt
+          tar -czf "$ASSET" -C package "$BINARY" README.md SiliconCraft-game-engine-LICENSE.txt
 
       - name: Archive Windows binary
         if: runner.os == 'Windows'
         env:
           ASSET: siliconcraft-emulator-${{ matrix.platform }}.zip
           BINARY: ${{ matrix.binary }}
-        run: Compress-Archive -Path "target/release/$env:BINARY", README.md -DestinationPath $env:ASSET
+        run: |
+          Copy-Item src/cpu/game/LICENSE SiliconCraft-game-engine-LICENSE.txt
+          Compress-Archive -Path "target/release/$env:BINARY", README.md, SiliconCraft-game-engine-LICENSE.txt -DestinationPath $env:ASSET
 
       - uses: actions/upload-artifact@v4
         with:

@@ -41,9 +41,13 @@ impl Framebuffer {
         &self.pixels
     }
 
-    pub(crate) fn copy_pixels_from(&mut self, source: &Self) {
-        self.pixels.copy_from_slice(&source.pixels);
+    pub(crate) fn replace_pixels(&mut self, pixels: &[u32]) {
+        self.pixels.copy_from_slice(pixels);
         self.dirty = true;
+    }
+
+    pub(crate) fn copy_pixels_from(&mut self, source: &Self) {
+        self.replace_pixels(source.pixels());
     }
 
     pub fn set_pixel(&mut self, x: i32, y: i32, mut color: u32) {

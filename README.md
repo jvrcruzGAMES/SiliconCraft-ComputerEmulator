@@ -115,8 +115,15 @@ siliconcraft-emulator [OPTIONS] <file.sc | file.o | file.asm | file.n | file.n2 
 
 Run a program built with the standalone SiliconCraft compiler with
 `siliconcraft-emulator --headless program.sc`. The emulator accepts SCPK v3
-packages with or without metadata and raw SCBC v1 `.o` files. Compiled
-binaries run without the compiler or a Java runtime.
+packages with or without metadata and ROMFS, including gzip-compressed
+packages, and raw SCBC v1 `.o` files. These formats load without a compiler.
+
+ROMFS is mounted from the active package. `RFSCOUNT`, `RFSOPEN`, `RFSSIZE`,
+`RFSNAME` and `RFSREAD` enumerate and read its embedded assets. `GMATH` runs
+directly in the emulator. `GSPRITE`, `G2D`, `G3D` and `GFRAME` use the
+bundled SiliconCraft game renderer and require a Java 21 JDK (`JAVA_HOME`
+or `java` and `javac` on PATH). The first game instruction starts the
+renderer. Game frames are available in the window and via `--save-fb`.
 
 `SEXEC` also loads either binary format from the beginning of an attached
 drive image. For example, attach `program.o` with `--drive 1:program.o` and

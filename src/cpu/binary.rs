@@ -1,5 +1,7 @@
 use super::instruction::Opcode;
+use super::romfs::RomFs;
 use std::collections::HashMap;
+use std::io::Read;
 
 // Stable SCBC v1 opcode IDs. Empty entries are reserved.
 const OPCODES: &[&str] = &[
@@ -116,13 +118,24 @@ const OPCODES: &[&str] = &[
     "GPUBLIT",   // 110
     "GPUSWAP",   // 111
     "GPUSYNC",   // 112
+    "RFSCOUNT",  // 113
+    "RFSOPEN",   // 114
+    "RFSSIZE",   // 115
+    "RFSNAME",   // 116
+    "RFSREAD",   // 117
+    "GSPRITE",   // 118
+    "G2D",       // 119
+    "G3D",       // 120
+    "GMATH",     // 121
+    "GFRAME",    // 122
 ];
 
 pub fn has_magic(bytes: &[u8]) -> bool {
-    bytes.starts_with(b"SCPK") || bytes.starts_with(b"SCBC")
+    bytes.starts_with(b"SCPK") || bytes.starts_with(b"SCBC") || bytes.starts_with(&[0x1f, 0x8b])
 }
 
 pub(super) struct Image {
+    pub romfs: RomFs,
     pub outputs: HashMap<usize, Output>,
     pub segments: Vec<(i32, Vec<u8>)>,
 }
@@ -135,10 +148,25 @@ pub(super) struct Output {
 
 impl Image {
     pub fn decode(bytes: &[u8]) -> Result<(Vec<String>, Self), String> {
-        let bytes = if bytes.starts_with(b"SCPK") {
-            program_section(bytes)?
+        const MAX_PACKAGE_BYTES: u64 = 64 * 1024 * 1024;
+        let mut expanded = Vec::new();
+        let bytes = if bytes.starts_with(&[0x1f, 0x8b]) {
+            flate2::read::GzDecoder::new(bytes)
+                .take(MAX_PACKAGE_BYTES + 1)
+                .read_to_end(&mut expanded)
+                .map_err(|error| format!("Invalid compressed .sc package: {error}"))?;
+            if expanded.len() as u64 > MAX_PACKAGE_BYTES {
+                return Err("Compressed .sc package exceeds the 64 MiB limit".into());
+            }
+            expanded.as_slice()
         } else {
             bytes
+        };
+        let (bytes, romfs) = if bytes.starts_with(b"SCPK") {
+            let (program, romfs) = program_sections(bytes)?;
+            (program, RomFs::decode(romfs)?)
+        } else {
+            (bytes, RomFs::default())
         };
         let mut input = Reader(bytes);
         if input.take(4)? != b"SCBC" {
@@ -173,6 +201,7 @@ impl Image {
 
         let mut lines = Vec::with_capacity(code_len);
         let mut image = Self {
+            romfs,
             outputs: HashMap::new(),
             segments,
         };
@@ -189,7 +218,7 @@ impl Image {
     }
 }
 
-fn program_section(bytes: &[u8]) -> Result<&[u8], String> {
+fn program_sections(bytes: &[u8]) -> Result<(&[u8], &[u8]), String> {
     let mut input = Reader(bytes);
     input.take(4)?;
     if input.u16()? != 3 {
@@ -198,11 +227,11 @@ fn program_section(bytes: &[u8]) -> Result<&[u8], String> {
     input.take(2)?;
     let count = input.u16()? as usize;
     input.take(2)?;
-    if !(2..=3).contains(&count) {
+    if !(2..=4).contains(&count) {
         return Err("Invalid SCPK section count".into());
     }
     let header = 12 + count * 12;
-    let mut sections = [None, None, None];
+    let mut sections = [None; 4];
     for index in 0..count {
         let id = input.u16()? as usize;
         input.take(2)?;
@@ -227,7 +256,8 @@ fn program_section(bytes: &[u8]) -> Result<&[u8], String> {
         sections[id - 1] = Some((start, end));
     }
     let (start, end) = sections[2].ok_or("SCPK is missing its program section")?;
-    Ok(&bytes[start..end])
+    let romfs = sections[3].map_or(&[][..], |(a, b)| &bytes[a..b]);
+    Ok((&bytes[start..end], romfs))
 }
 
 fn decode_instruction(
