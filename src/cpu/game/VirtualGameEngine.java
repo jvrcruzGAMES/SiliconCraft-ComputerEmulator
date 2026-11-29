@@ -1,12 +1,6 @@
-// Adapted from SiliconCraft aa94f8c. See LICENSE in this directory.
+// Adapted from SiliconCraft aba1b00. See LICENSE in this directory.
 package games.jvrcruz.siliconcraft.vm;
 
-import javax.imageio.ImageIO;
-import java.awt.image.BufferedImage;
-import java.io.ByteArrayInputStream;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
-import java.nio.charset.StandardCharsets;
 import java.util.*;
 
 /**
@@ -14,18 +8,16 @@ import java.util.*;
  * {@code GMATH}, and {@code GFRAME} instructions inside {@link VirtualCpu}.
  *
  * <p>Provides a Kaboom.js-style 2D entity/AABB physics/camera runtime and a Three.js-style
- * 3D scene graph + Z-buffered triangle rasterizer with Wavefront {@code .obj} mesh loading
+ * 3D scene graph + Z-buffered triangle rasterizer with native {@code .scmesh} mesh loading
  * and sprite sheet decoding from {@code romfs} or guest RAM. All mutations run on the CPU's
  * {@code executionLock}; presented frames copy cleanly to {@link VirtualCpu#getFramebuffer()}
- * or {@link VirtualGpu#submitPresentFrame(int[])}.
+ * or {@link VirtualGpu#trySubmitPresentFrame(int[])}.
  */
 public final class VirtualGameEngine {
 
     public static final int WIDTH = 960;
     public static final int HEIGHT = 540;
     public static final int PIXELS = WIDTH * HEIGHT;
-
-    public static final int SCSP_MAGIC = 0x50534353; // "SCSP" little-endian
 
     public static final int MAX_SPRITES = 256;
     public static final int MAX_SPRITE_DIM = 2048;
@@ -168,6 +160,11 @@ public final class VirtualGameEngine {
 
     // Frame timing
     private long lastBeginMs = 0L;
+    private boolean hasBegunFrame = false;
+    private long frameStartNanos = 0L;
+    private long frameIntervalNanos = 0L;
+    private boolean frameOpen = false;
+    private boolean framePacingPending = false;
     private int lastDtMs = 16;
     private int smoothedFps = 60;
     private int frameCounter = 0;
@@ -189,6 +186,11 @@ public final class VirtualGameEngine {
         reset2D();
         reset3D();
         lastBeginMs = 0L;
+        hasBegunFrame = false;
+        frameStartNanos = 0L;
+        frameIntervalNanos = 0L;
+        frameOpen = false;
+        framePacingPending = false;
         lastDtMs = 16;
         smoothedFps = 60;
         frameCounter = 0;
@@ -238,18 +240,40 @@ public final class VirtualGameEngine {
     // -------------------------------------------------------------------------
 
     public int beginFrame(long wallMillis, int targetFps) {
+        return beginFrame(wallMillis, targetFps, System.nanoTime());
+    }
+
+    public int beginFrame(long wallMillis, int targetFps, long nowNanos) {
         int dt;
-        if (lastBeginMs == 0L) {
-            dt = targetFps > 0 ? Math.max(1, 1000 / targetFps) : 16;
+        if (!hasBegunFrame) {
+            dt = targetFps > 0 ? Math.max(1, Math.min(100, 1000 / targetFps)) : 16;
         } else {
             long raw = wallMillis - lastBeginMs;
             dt = (int) Math.max(1L, Math.min(100L, raw));
         }
         lastBeginMs = wallMillis;
+        hasBegunFrame = true;
+        frameStartNanos = nowNanos;
+        frameIntervalNanos = targetFps > 0 ? Math.max(1L, 1_000_000_000L / targetFps) : 0L;
+        frameOpen = true;
+        framePacingPending = false;
         lastDtMs = dt;
         int instFps = Math.max(1, Math.min(999, 1000 / dt));
         smoothedFps = (smoothedFps * 3 + instFps) / 4;
         return dt;
+    }
+
+    /** Arms a deadline; the VM yields its worker instead of sleeping inside a guest instruction. */
+    public void finishFrame() {
+        framePacingPending = frameOpen && frameIntervalNanos > 0L;
+        frameOpen = false;
+    }
+
+    public boolean isFramePacingPending(long nowNanos) {
+        if (framePacingPending && nowNanos - frameStartNanos >= frameIntervalNanos) {
+            framePacingPending = false;
+        }
+        return framePacingPending;
     }
 
     public int getLastDtMs() {
@@ -392,46 +416,12 @@ public final class VirtualGameEngine {
     // -------------------------------------------------------------------------
 
     public int loadSpriteFromBytes(byte[] raw) {
-        if (raw == null || raw.length == 0 || sprites.size() >= MAX_SPRITES) {
-            return -1;
-        }
-        // Check raw SCSP container first (guaranteed dependency-free & headless-safe)
-        if (raw.length >= 16) {
-            ByteBuffer bb = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN);
-            if (bb.getInt(0) == SCSP_MAGIC) {
-                int w = bb.getInt(4);
-                int h = bb.getInt(8);
-                if (w <= 0 || h <= 0 || w > MAX_SPRITE_DIM || h > MAX_SPRITE_DIM) {
-                    return -1;
-                }
-                long total = (long) w * h;
-                if (total > MAX_SPRITE_PIXELS || 16L + total * 4L > raw.length) {
-                    return -1;
-                }
-                int[] px = new int[(int) total];
-                bb.position(16);
-                for (int i = 0; i < px.length; i++) {
-                    px[i] = bb.getInt();
-                }
-                return registerSprite(w, h, px);
-            }
-        }
-        // Standard PNG / BMP / JPG / GIF via ImageIO
-        try {
-            BufferedImage img = ImageIO.read(new ByteArrayInputStream(raw));
-            if (img == null) {
-                return -1;
-            }
-            int w = img.getWidth();
-            int h = img.getHeight();
-            if (w <= 0 || h <= 0 || w > MAX_SPRITE_DIM || h > MAX_SPRITE_DIM || (long) w * h > MAX_SPRITE_PIXELS) {
-                return -1;
-            }
-            int[] px = img.getRGB(0, 0, w, h, null, 0, w);
-            return registerSprite(w, h, px);
-        } catch (Throwable ignored) {
-            return -1;
-        }
+        if (sprites.size() >= MAX_SPRITES) return -1;
+        GameAssetFormats.Texture texture = GameAssetFormats.decodeTexture(raw);
+        if (texture == null) return -1;
+        int id = registerSprite(texture.width(), texture.height(), texture.pixels());
+        sliceSprite(id, texture.frameWidth(), texture.frameHeight());
+        return id;
     }
 
     public int loadSpriteFromRam(int[] ram, int ptr, int w, int h) {
@@ -965,91 +955,18 @@ public final class VirtualGameEngine {
         return registerObject3D(vx, vy, vz, i0, i1, i2, color);
     }
 
-    public int loadObjMesh(byte[] objBytes, int scaleMilli, int color) {
-        if (objBytes == null || objBytes.length == 0 || objects3D.size() >= MAX_3D_OBJECTS) {
-            return -1;
-        }
+    public int loadNativeMesh(byte[] raw, int scaleMilli, int color) {
+        if (objects3D.size() >= MAX_3D_OBJECTS) return -1;
+        GameAssetFormats.Mesh mesh = GameAssetFormats.decodeMesh(raw);
+        if (mesh == null) return -1;
         float scale = (scaleMilli == 0 ? 1000 : scaleMilli) / 1000f;
-        String text = new String(objBytes, StandardCharsets.UTF_8);
-        List<Float> xs = new ArrayList<>();
-        List<Float> ys = new ArrayList<>();
-        List<Float> zs = new ArrayList<>();
-        List<Integer> t0 = new ArrayList<>();
-        List<Integer> t1 = new ArrayList<>();
-        List<Integer> t2 = new ArrayList<>();
-
-        String[] lines = text.split("\\r?\\n");
-        for (String raw : lines) {
-            String line = raw.trim();
-            if (line.isEmpty() || line.startsWith("#")) continue;
-            if (line.startsWith("v ") || line.startsWith("v\t")) {
-                if (xs.size() >= MAX_OBJ_VERTICES) break;
-                String[] parts = line.split("\\s+");
-                if (parts.length >= 4) {
-                    try {
-                        xs.add(Float.parseFloat(parts[1]) * scale);
-                        ys.add(Float.parseFloat(parts[2]) * scale);
-                        zs.add(Float.parseFloat(parts[3]) * scale);
-                    } catch (NumberFormatException ignored) {
-                    }
-                }
-            } else if (line.startsWith("f ") || line.startsWith("f\t")) {
-                String[] parts = line.split("\\s+");
-                if (parts.length >= 4) {
-                    int[] poly = new int[parts.length - 1];
-                    boolean ok = true;
-                    for (int k = 1; k < parts.length; k++) {
-                        int idx = parseObjVertexIndex(parts[k], xs.size());
-                        if (idx < 0 || idx >= xs.size()) {
-                            ok = false;
-                            break;
-                        }
-                        poly[k - 1] = idx;
-                    }
-                    if (ok && poly.length >= 3) {
-                        for (int k = 1; k < poly.length - 1; k++) {
-                            if (t0.size() >= MAX_OBJ_TRIS) break;
-                            t0.add(poly[0]);
-                            t1.add(poly[k]);
-                            t2.add(poly[k + 1]);
-                        }
-                    }
-                }
-            }
+        for (int i = 0; i < mesh.x().length; i++) {
+            mesh.x()[i] *= scale;
+            mesh.y()[i] *= scale;
+            mesh.z()[i] *= scale;
+            if (!Float.isFinite(mesh.x()[i]) || !Float.isFinite(mesh.y()[i]) || !Float.isFinite(mesh.z()[i])) return -1;
         }
-
-        if (xs.isEmpty() || t0.isEmpty()) {
-            return -1;
-        }
-        float[] vx = new float[xs.size()];
-        float[] vy = new float[ys.size()];
-        float[] vz = new float[zs.size()];
-        for (int i = 0; i < xs.size(); i++) {
-            vx[i] = xs.get(i);
-            vy[i] = ys.get(i);
-            vz[i] = zs.get(i);
-        }
-        int[] i0 = new int[t0.size()];
-        int[] i1 = new int[t1.size()];
-        int[] i2 = new int[t2.size()];
-        for (int i = 0; i < t0.size(); i++) {
-            i0[i] = t0.get(i);
-            i1[i] = t1.get(i);
-            i2[i] = t2.get(i);
-        }
-        return registerObject3D(vx, vy, vz, i0, i1, i2, color);
-    }
-
-    private static int parseObjVertexIndex(String token, int vertCount) {
-        int slash = token.indexOf('/');
-        String num = slash >= 0 ? token.substring(0, slash) : token;
-        try {
-            int raw = Integer.parseInt(num);
-            if (raw > 0) return raw - 1;
-            if (raw < 0) return vertCount + raw;
-        } catch (NumberFormatException ignored) {
-        }
-        return -1;
+        return registerObject3D(mesh.x(), mesh.y(), mesh.z(), mesh.i0(), mesh.i1(), mesh.i2(), color);
     }
 
     private int registerObject3D(float[] vx, float[] vy, float[] vz, int[] i0, int[] i1, int[] i2, int color) {

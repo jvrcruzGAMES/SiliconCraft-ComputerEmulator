@@ -1,6 +1,7 @@
 use super::framebuffer::{FB_HEIGHT, FB_WIDTH};
 use super::{Framebuffer, Ram};
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 const VRAM_BYTES: usize = 2 * 1024 * 1024;
 const COMPUTE_UNITS: usize = 4;
@@ -88,6 +89,23 @@ impl Gpu {
         }
         self.queued_ram_pixels += pixels;
         self.queue.push_back(command);
+    }
+
+    pub fn can_queue_frame(&self) -> bool {
+        self.queue.len() <= QUEUE_CAPACITY - 2
+            && self.queued_ram_pixels <= 3 * FB_WIDTH * FB_HEIGHT
+    }
+
+    pub fn poll_fence(&mut self) -> bool {
+        let start = Instant::now();
+        for _ in 0..256 {
+            let Some(command) = self.queue.pop_front() else { return true };
+            self.execute(command);
+            if start.elapsed() >= Duration::from_millis(1) {
+                break;
+            }
+        }
+        self.queue.is_empty()
     }
 
     pub fn advance(&mut self) {

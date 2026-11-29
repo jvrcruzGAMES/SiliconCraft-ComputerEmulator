@@ -44,7 +44,12 @@ fn gpu_draws_on_the_back_buffer_and_presents_on_swap() {
         0x80ff0000u32 as i32,
         0x332211,
     ]);
-    cpu.execute_cycles(100);
+    for _ in 0..100 {
+        if cpu.state != State::Running {
+            break;
+        }
+        cpu.execute_cycles(100);
+    }
     assert_eq!(cpu.state, State::Halted, "{:?}", cpu.terminal_output);
     assert_eq!(&cpu.ram.as_slice()[10..17], &[1, 0, 2, 2_097_152, 4, 1, 0]);
     assert_eq!(cpu.ram.read(17).unwrap() as u32, 0xff800000);

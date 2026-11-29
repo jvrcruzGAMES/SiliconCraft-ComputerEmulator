@@ -11,7 +11,7 @@ pub mod network;
 mod heap;
 
 use std::collections::{HashMap, VecDeque};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use instruction::{CompiledInstruction, Opcode, Operand, Register};
 use assembler::Assembler;
 use crate::hardware::gpu::{Command as GpuCommand, Gpu};
@@ -125,6 +125,9 @@ pub struct VirtualCpu {
     pub program: Vec<String>,
     binary_image: Option<binary::Image>,
     game_engine: Option<game::Engine>,
+    frame_end: Option<Instant>,
+    frame_wait: Option<Instant>,
+    gpu_fence_pending: bool,
     pub compiled_program: Vec<CompiledInstruction>,
     pub labels: HashMap<String, usize>,
     pub data_labels: HashMap<String, usize>,
@@ -183,6 +186,9 @@ impl VirtualCpu {
             program: Vec::new(),
             binary_image: None,
             game_engine: None,
+            frame_end: None,
+            frame_wait: None,
+            gpu_fence_pending: false,
             compiled_program: Vec::new(),
             labels: HashMap::new(),
             data_labels: HashMap::new(),
@@ -208,6 +214,9 @@ impl VirtualCpu {
 
     fn install_program(&mut self, program: Vec<String>, image: Option<binary::Image>) {
         self.game_engine = None;
+        self.frame_end = None;
+        self.frame_wait = None;
+        self.gpu_fence_pending = false;
         self.program = program;
         self.binary_image = image;
         self.preprocess_labels();
@@ -383,6 +392,9 @@ impl VirtualCpu {
 
     pub fn reset(&mut self) {
         self.game_engine = None;
+        self.frame_end = None;
+        self.frame_wait = None;
+        self.gpu_fence_pending = false;
         self.pc = 0;
         self.reg_a = 0;
         self.reg_b = 0;
@@ -431,6 +443,9 @@ impl VirtualCpu {
 
     pub fn power_off(&mut self) {
         self.game_engine = None;
+        self.frame_end = None;
+        self.frame_wait = None;
+        self.gpu_fence_pending = false;
         self.flush_line_buffer();
         self.state = State::Off;
         self.gpu.discard_commands();
@@ -795,12 +810,22 @@ impl VirtualCpu {
         }
     }
 
+    /// The remaining delay before the guest can begin its next frame.
+    pub fn frame_wait_remaining(&self) -> Duration {
+        self.frame_wait.map_or(Duration::ZERO, |deadline| {
+            deadline.saturating_duration_since(Instant::now())
+        })
+    }
+
     pub fn step(&mut self) {
         if self.state != State::Running && self.state != State::Paused {
             return;
         }
+        self.check_timer_trigger();
         self.execute_next_instruction();
-        self.gpu.advance();
+        if !self.gpu_fence_pending {
+            self.gpu.advance();
+        }
     }
 
     pub fn tick(&mut self, max_cycles: usize) {
@@ -815,34 +840,51 @@ impl VirtualCpu {
             }
             if self.sleep_ticks_remaining > 0 {
                 self.sleep_ticks_remaining -= 1;
-                self.gpu.advance();
+                if !self.gpu_fence_pending {
+                    self.gpu.advance();
+                }
                 return;
             }
         }
 
-        let mut count = 0;
         let start = Instant::now();
-        while self.state == State::Running && count < max_cycles {
+        for count in 0..max_cycles {
+            if self.state != State::Running {
+                break;
+            }
+            let before = self.cycles;
             self.execute_next_instruction();
-            count += 1;
-            if (count & 63) == 0 {
+            if self.cycles == before || self.gpu_fence_pending || self.sleep_ticks_remaining > 0 {
+                break;
+            }
+            if (count & 63) == 63 {
                 self.check_timer_trigger();
                 if start.elapsed().as_millis() > 10 {
                     break;
                 }
             }
-            if self.sleep_ticks_remaining > 0 {
-                break;
-            }
         }
-        self.gpu.advance();
+        if !self.gpu_fence_pending {
+            self.gpu.advance();
+        }
     }
 
     pub fn execute_next_instruction(&mut self) {
+        if self.gpu_fence_pending {
+            self.gpu_fence_pending = !self.gpu.poll_fence();
+            if self.gpu_fence_pending {
+                return;
+            }
+        }
         self.peripheral_bus.service();
         self.network_port.service();
         self.check_and_dispatch_interrupt();
         if matches!(self.state, State::Error(_)) {
+            return;
+        }
+        if self.frame_wait_remaining().is_zero() {
+            self.frame_wait = None;
+        } else if !self.in_interrupt_handler {
             return;
         }
 
@@ -1160,7 +1202,7 @@ impl VirtualCpu {
                 return Ok(());
             }
             Opcode::GPUSYNC => {
-                self.gpu.flush();
+                self.gpu_fence_pending = !self.gpu.poll_fence();
                 return Ok(());
             }
             _ => unreachable!(),
@@ -1315,15 +1357,30 @@ impl VirtualCpu {
         if self.game_engine.is_none() {
             self.game_engine = Some(game::Engine::start()?);
         }
+        if opcode == Opcode::GFRAME && op == 6 && self.gpu.selected() && !self.gpu.can_queue_frame() {
+            // Retry before asking the renderer to publish or increment its frame counter.
+            self.pc -= 1;
+            self.cycles -= 1;
+            self.gpu_fence_pending = !self.gpu.poll_fence();
+            return Ok(());
+        }
+        let frame_start = Instant::now();
         let (result, frame) = self.game_engine.as_mut().unwrap().invoke(kind, op as u8, &values, &payload)?;
+        if opcode == Opcode::GFRAME && op == 0 {
+            self.frame_end = (values[0] > 0).then(|| {
+                frame_start + Duration::from_nanos((1_000_000_000 / values[0] as u64).max(1))
+            });
+            self.frame_wait = None;
+        }
         if let Some(frame) = frame {
+            self.frame_wait = self.frame_end.take();
             self.framebuffer.set_mode(1);
             self.gpu.front.set_mode(1);
             if self.gpu.selected() {
                 use crate::hardware::framebuffer::{FB_WIDTH, FB_HEIGHT};
                 self.gpu.submit(GpuCommand::RamBlit([0, 0, FB_WIDTH as i32, FB_HEIGHT as i32], frame));
                 self.gpu.submit(GpuCommand::Swap);
-                self.gpu.flush();
+                self.gpu_fence_pending = !self.gpu.poll_fence();
             } else {
                 self.framebuffer.replace_pixels(&frame);
             }
@@ -2253,4 +2310,54 @@ fn output_string(arg: &str) -> Option<String> {
     let text = arg.strip_prefix(quote)?.strip_suffix(quote)?;
     Some(text.replace("\\n", "\n").replace("\\t", "\t").replace("\\r", "\r")
         .replace("\\\"", "\"").replace("\\'", "'"))
+}
+
+#[cfg(test)]
+mod pacing_tests {
+    use super::*;
+
+    #[test]
+    fn frame_pacing_yields_guest_work_but_allows_interrupts() {
+        let mut cpu = VirtualCpu::new(32);
+        cpu.burn_to_rom(&[
+            "IVEC KEYBOARD, 3", "MOV A, 123", "HLT", "MOV [0], A", "IRET",
+        ]);
+        cpu.step();
+        cpu.frame_wait = Some(Instant::now() + Duration::from_secs(30));
+        let before = cpu.cycles;
+        cpu.tick(100);
+        assert_eq!(cpu.cycles, before);
+
+        cpu.queue_keyboard_interrupt(42);
+        cpu.tick(100);
+        assert_eq!(cpu.ram.read(0), Ok(42));
+        assert_eq!(cpu.pc, 1);
+        assert_eq!(cpu.state, State::Running);
+
+        cpu.frame_wait = Some(Instant::now());
+        cpu.tick(100);
+        assert_eq!(cpu.reg_a, 123);
+        assert_eq!(cpu.state, State::Halted);
+    }
+
+    #[test]
+    fn gpu_sync_drains_across_slices_before_running_next_instruction() {
+        let mut cpu = VirtualCpu::new(32);
+        cpu.burn_to_rom(&["GPUSYNC", "GFXSTAT A, 7", "HLT"]);
+        for _ in 0..600 {
+            cpu.gpu.submit(GpuCommand::Pixel(0, 0, 0));
+        }
+        cpu.tick(100);
+        assert_eq!(cpu.pc, 1);
+        assert!(cpu.gpu_fence_pending);
+        for _ in 0..32 {
+            cpu.tick(100);
+            if cpu.state != State::Running {
+                break;
+            }
+        }
+        assert_eq!(cpu.state, State::Halted);
+        assert_eq!(cpu.reg_a, 0);
+        assert_eq!(cpu.gpu.status(5), 600);
+    }
 }

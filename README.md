@@ -123,7 +123,10 @@ ROMFS is mounted from the active package. `RFSCOUNT`, `RFSOPEN`, `RFSSIZE`,
 directly in the emulator. `GSPRITE`, `G2D`, `G3D` and `GFRAME` use the
 bundled SiliconCraft game renderer and require a Java 21 JDK (`JAVA_HOME`
 or `java` and `javac` on PATH). The first game instruction starts the
-renderer. Game frames are available in the window and via `--save-fb`.
+renderer. Use `.sctex` textures and `.scmesh` meshes with ROMFS; SiliconCraft's
+FormatMaster converts image and OBJ sources into those formats. A positive
+FPS passed to `GFRAME BEGIN` paces the program after `GFRAME FLIP`. Game frames
+are available in the window and via `--save-fb`.
 
 `SEXEC` also loads either binary format from the beginning of an attached
 drive image. For example, attach `program.o` with `--drive 1:program.o` and

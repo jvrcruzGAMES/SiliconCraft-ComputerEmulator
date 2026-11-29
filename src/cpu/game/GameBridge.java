@@ -17,7 +17,6 @@ public final class GameBridge {
     private void run() throws IOException {
         var input = new DataInputStream(new BufferedInputStream(System.in));
         var output = new DataOutputStream(new BufferedOutputStream(System.out));
-        javax.imageio.ImageIO.setUseCache(false);
         output.writeInt(0x5343474D); // SCGM handshake
         output.flush();
         int kind;
@@ -94,7 +93,7 @@ public final class GameBridge {
     private int scene3d(int op, int[] a, byte[] payload) {
         return switch (op) {
             case 0 -> engine.add3DMesh(a[0], a[1], a[2], a[3], a[4]);
-            case 1 -> engine.loadObjMesh(payload, a[1], a[2]);
+            case 1 -> engine.loadNativeMesh(payload, a[1], a[2]);
             case 2 -> engine.set3DPos(a[0], a[1], a[2], a[3]);
             case 3 -> engine.set3DRot(a[0], a[1], a[2], a[3]);
             case 4 -> engine.set3DScale(a[0], a[1], a[2], a[3]);
@@ -112,9 +111,14 @@ public final class GameBridge {
         };
     }
 
+    private int beginFrame(int targetFps) {
+        long now = System.nanoTime();
+        return engine.beginFrame(now / 1_000_000L, targetFps, now);
+    }
+
     private int frame(int op, int[] a, byte[] payload) {
         return switch (op) {
-            case 0 -> engine.beginFrame(System.currentTimeMillis(), a[0]);
+            case 0 -> beginFrame(a[0]);
             case 1 -> { engine.clear(a[0]); yield 1; }
             case 2 -> { engine.fillRect(a[0], a[1], a[2], a[3], a[4]); yield 1; }
             case 3 -> { engine.drawLine(a[0], a[1], a[2], a[3], a[4]); yield 1; }

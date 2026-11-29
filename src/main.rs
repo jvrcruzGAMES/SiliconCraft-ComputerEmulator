@@ -317,8 +317,16 @@ fn main() {
         let mut executed = 0;
         let batch_size = 5000;
         while cpu.state == State::Running && executed < max_cycles {
-            cpu.tick(batch_size);
-            executed += batch_size;
+            let before = cpu.cycles;
+            cpu.tick(batch_size.min(max_cycles - executed));
+            let advanced = (cpu.cycles - before) as usize;
+            executed += advanced;
+            if advanced == 0 && cpu.state == State::Running {
+                let delay = cpu.frame_wait_remaining().min(std::time::Duration::from_millis(1));
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+            }
 
             // Print any new terminal lines
             while !cpu.terminal_output.is_empty() {

@@ -19,6 +19,10 @@ impl Engine {
                 "VirtualGameEngine.java",
                 include_str!("VirtualGameEngine.java"),
             ),
+            (
+                "GameAssetFormats.java",
+                include_str!("GameAssetFormats.java"),
+            ),
             ("GameBridge.java", include_str!("GameBridge.java")),
         ];
         for (file, source) in sources {
