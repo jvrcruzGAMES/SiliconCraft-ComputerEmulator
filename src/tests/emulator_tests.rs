@@ -1,5 +1,4 @@
-use siliconcraft_emulator::{VirtualCpu, Register, State, ProjectResolver};
-use std::collections::HashMap;
+use siliconcraft_emulator::{VirtualCpu, Register, State};
 
 #[test]
 fn test_basic_arithmetic() {
@@ -298,104 +297,6 @@ fn test_maximum_ram_and_storage_and_rom() {
 }
 
 #[test]
-fn test_project_n_imports_assembly() {
-    let mut files = HashMap::new();
-    files.insert(
-        "main.n".to_string(),
-        vec![
-            r#"import "math_sub.asm";"#.to_string(),
-            "fn main() {".to_string(),
-            "    A = 20".to_string(),
-            "    call(add_ten)".to_string(),
-            "}".to_string(),
-            "main()".to_string(),
-            "asm {".to_string(),
-            "    HLT".to_string(),
-            "}".to_string(),
-        ],
-    );
-    files.insert(
-        "math_sub.asm".to_string(),
-        vec![
-            "add_ten:".to_string(),
-            "ADD A, 10".to_string(),
-            "RET".to_string(),
-        ],
-    );
-
-    let compiled = ProjectResolver::compile_project(&files, None).expect("Project compilation should succeed");
-    let mut cpu = VirtualCpu::default();
-    cpu.load_program_lines(&compiled).expect("Assembly should succeed");
-    cpu.execute_cycles(200);
-
-    assert_eq!(cpu.state, State::Halted);
-    assert_eq!(cpu.read_reg(Register::A), 30);
-}
-
-#[test]
-fn test_pure_assembly_project_imports() {
-    let mut files = HashMap::new();
-    files.insert(
-        "main.asm".to_string(),
-        vec![
-            r#"include "helper.asm""#.to_string(),
-            "MOV A, 5".to_string(),
-            "CALL triple_a".to_string(),
-            "HLT".to_string(),
-        ],
-    );
-    files.insert(
-        "helper.asm".to_string(),
-        vec![
-            "triple_a:".to_string(),
-            "MUL A, 3".to_string(),
-            "RET".to_string(),
-        ],
-    );
-
-    let compiled = ProjectResolver::compile_project(&files, None).expect("Project compilation should succeed");
-    let mut cpu = VirtualCpu::default();
-    cpu.load_program_lines(&compiled).expect("Assembly should succeed");
-    cpu.execute_cycles(200);
-
-    assert_eq!(cpu.state, State::Halted);
-    assert_eq!(cpu.read_reg(Register::A), 15);
-}
-
-#[test]
-fn test_assembly_imports_n_project() {
-    let mut files = HashMap::new();
-    files.insert(
-        "main.asm".to_string(),
-        vec![
-            r#"include "logic.n""#.to_string(),
-            "CALL compute".to_string(),
-            "ADD A, 5".to_string(),
-            "HLT".to_string(),
-        ],
-    );
-    files.insert(
-        "logic.n".to_string(),
-        vec![
-            "fn compute() {".to_string(),
-            "    A = 7".to_string(),
-            "    B = 8".to_string(),
-            "    A = A + B".to_string(),
-            "}".to_string(),
-        ],
-    );
-
-    let compiled = ProjectResolver::compile_project(&files, None).expect("Project compilation should succeed");
-    let mut cpu = VirtualCpu::default();
-    cpu.load_program_lines(&compiled).expect("Assembly should succeed");
-    cpu.execute_cycles(200);
-
-    assert_eq!(cpu.state, State::Halted);
-    // 7 + 8 = 15 -> + 5 = 20
-    assert_eq!(cpu.read_reg(Register::A), 20);
-}
-
-#[test]
 fn test_emulator_window_creation() {
     let program = vec![
         r#"OUT "Hello Vulkan!""#.to_string(),
@@ -467,19 +368,6 @@ fn storage_instructions_handle_the_last_byte_and_signed_capacity() {
 
     cpu.reset();
     assert_eq!(cpu.storage.read_byte(2, i32::MAX as usize), Ok(255));
-}
-
-#[test]
-fn storage_can_boot_code_from_bytes_without_overwriting_rom() {
-    let mut cpu = VirtualCpu::default();
-    for (index, value) in b"MOV A, 42\nSDRV B\nHLT".iter().enumerate() {
-        cpu.storage.write_byte(2, index, i32::from(*value)).unwrap();
-    }
-    cpu.burn_to_rom(&["SEXEC 2"]);
-    cpu.execute_cycles(50);
-    assert_eq!(cpu.state, State::Halted);
-    assert_eq!((cpu.reg_a, cpu.reg_b), (42, 2));
-    assert_eq!(cpu.rom(), ["SEXEC 2"]);
 }
 
 #[test]

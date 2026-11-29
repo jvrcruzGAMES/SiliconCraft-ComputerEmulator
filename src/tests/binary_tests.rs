@@ -189,7 +189,7 @@ fn romfs_opcodes_read_names_and_packed_or_unpacked_bytes() {
     ]
     .map(String::from)
     .to_vec();
-    cpu.compile_bytecode();
+    cpu.prepare_instructions();
     cpu.execute_cycles(10);
     assert_eq!(cpu.state, State::Halted);
     assert_eq!(&cpu.ram.as_slice()[..5], &[9, 5, 5, 2, -1]);

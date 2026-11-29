@@ -1,5 +1,6 @@
 use std::io::{BufWriter, Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::{env, path::PathBuf};
 
 use crate::hardware::framebuffer::{FB_HEIGHT, FB_WIDTH};
 
@@ -7,63 +8,40 @@ pub(super) struct Engine {
     child: Child,
     input: BufWriter<ChildStdin>,
     output: ChildStdout,
-    // Keep the compiled classes available until the worker exits.
-    _classes: tempfile::TempDir,
+    // Keep the bundled renderer available until the worker exits.
+    _runtime: tempfile::TempDir,
 }
 
 impl Engine {
     pub fn start() -> Result<Self, String> {
-        let classes = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let sources = [
-            (
-                "VirtualGameEngine.java",
-                include_str!("VirtualGameEngine.java"),
-            ),
-            (
-                "GameAssetFormats.java",
-                include_str!("GameAssetFormats.java"),
-            ),
-            ("GameBridge.java", include_str!("GameBridge.java")),
-        ];
-        for (file, source) in sources {
-            std::fs::write(classes.path().join(file), source).map_err(|error| error.to_string())?;
-        }
-        let compiled = Command::new(super::n2::java_tool("javac"))
-            .args([
-                "--release",
-                "21",
-                "-encoding",
-                "UTF-8",
-                "-proc:none",
-                "-d",
-                ".",
-            ])
-            .args(sources.map(|(file, _)| file))
-            .current_dir(classes.path())
-            .output()
-            .map_err(|error| format!("Game instructions require a Java 21 JDK: {error}"))?;
-        if !compiled.status.success() {
-            return Err(format!(
-                "Could not compile game engine: {}",
-                String::from_utf8_lossy(&compiled.stderr)
-            ));
-        }
-
-        let mut child = Command::new(super::n2::java_tool("java"))
-            .args(["-Djava.awt.headless=true", "-Xmx512m", "-cp"])
-            .arg(classes.path())
-            .arg("games.jvrcruz.siliconcraft.vm.GameBridge")
+        let runtime = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let jar = runtime.path().join("game-renderer.jar");
+        std::fs::write(
+            &jar,
+            include_bytes!(concat!(env!("OUT_DIR"), "/game-renderer.jar")),
+        )
+        .map_err(|error| error.to_string())?;
+        let executable = format!("java{}", env::consts::EXE_SUFFIX);
+        let java = env::var_os("JAVA_HOME").map_or_else(
+            || PathBuf::from(&executable),
+            |home| PathBuf::from(home).join("bin").join(&executable),
+        );
+        let mut child = Command::new(java)
+            .args(["-Djava.awt.headless=true", "-Xmx512m", "-jar"])
+            .arg(jar)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
-            .map_err(|error| format!("Could not start game engine: {error}"))?;
+            .map_err(|error| {
+                format!("Could not start game engine (Java 21 or later is required): {error}")
+            })?;
         let input = BufWriter::new(child.stdin.take().unwrap());
         let output = child.stdout.take().unwrap();
         let mut engine = Self {
             child,
             input,
             output,
-            _classes: classes,
+            _runtime: runtime,
         };
         if engine.read_value().map_err(communication_error)? != 0x5343474d {
             return Err("Invalid game engine handshake".into());

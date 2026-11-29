@@ -2,16 +2,11 @@ use std::env;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
-use siliconcraft_emulator::{demos, VirtualCpu, State, ProjectResolver, NCompiler, run_emulator_window};
-
-enum ProgramInput {
-    Source(Vec<String>),
-    Binary(Vec<u8>),
-}
+use siliconcraft_emulator::{demos, VirtualCpu, State, run_emulator_window};
 
 fn print_help() {
     println!("SiliconCraft Virtual CPU Emulator");
-    println!("Usage: siliconcraft-emulator [OPTIONS] <file.sc | file.o | file.asm | file.n | file.n2 | project_dir>");
+    println!("Usage: siliconcraft-emulator [OPTIONS] <file.sc | file.o>");
     println!();
     println!("Options:");
     println!("  --demo <name>             Run a built-in demo ({})", demos::list_demos().join(", "));
@@ -178,100 +173,28 @@ fn main() {
         i += 1;
     }
 
+    let file_bytes;
     let program = if let Some(demo) = demo_name {
-        if let Some((_, lines)) = demos::get_demo(&demo) {
-            ProgramInput::Source(lines)
-        } else {
-            eprintln!("Unknown demo '{}'. Run with --list-demos to see available demos.", demo);
-            return;
-        }
-    } else if let Some(path) = file_path {
-        let p = Path::new(&path);
-        let extension = p.extension().and_then(|ext| ext.to_str()).unwrap_or("");
-        let is_package = extension.eq_ignore_ascii_case("sc");
-        let binary = if !p.is_dir() && (is_package || extension.eq_ignore_ascii_case("o")) {
-            match fs::read(p) {
-                Ok(bytes) if is_package || siliconcraft_emulator::cpu::binary::has_magic(&bytes) => Some(bytes),
-                Ok(_) => None,
-                Err(error) => {
-                    eprintln!("Failed to read {path}: {error}");
-                    std::process::exit(1);
-                }
-            }
-        } else {
-            None
+        let Some((_, bytes)) = demos::get_demo(&demo) else {
+            eprintln!("Unknown demo '{demo}'. Run with --list-demos to see available demos.");
+            std::process::exit(2);
         };
-        if let Some(bytes) = binary {
-            ProgramInput::Binary(bytes)
-        } else if p.is_dir() {
-            match ProjectResolver::load_project_from_dir(p) {
-                Ok(files) => match ProjectResolver::compile_project(&files, None) {
-                    Ok(lines) => ProgramInput::Source(lines),
-                    Err(e) => {
-                        eprintln!("Compilation failed: {}", e);
-                        return;
-                    }
-                },
-                Err(e) => {
-                    eprintln!("Failed to read project directory '{}': {}", path, e);
-                    return;
-                }
-            }
-        } else {
-            let parent = p.parent().unwrap_or(Path::new("."));
-            let filename = p.file_name().unwrap_or_default().to_string_lossy().to_string();
-            let parent_dir = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
-            let mut resolved = None;
-            if let Ok(files) = ProjectResolver::load_project_from_dir(parent_dir) {
-                if files.contains_key(&filename) {
-                    match ProjectResolver::compile_project(&files, Some(&filename)) {
-                        Ok(lines) => resolved = Some(ProgramInput::Source(lines)),
-                        Err(error) if ProjectResolver::is_n2_file(&filename) => {
-                            eprintln!("Compilation failed: {error}");
-                            std::process::exit(1);
-                        }
-                        Err(_) => {}
-                    }
-                }
-            }
-            if let Some(res) = resolved {
-                res
-            } else {
-                match fs::read_to_string(&path) {
-                    Ok(content) => {
-                        let raw_lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
-                        if ProjectResolver::is_n2_file(&filename) {
-                            let project = std::collections::HashMap::from([(filename.clone(), raw_lines)]);
-                            match ProjectResolver::compile_project(&project, Some(&filename)) {
-                                Ok(lines) => ProgramInput::Source(lines),
-                                Err(error) => {
-                                    eprintln!("Compilation failed: {error}");
-                                    std::process::exit(1);
-                                }
-                            }
-                        } else if path.ends_with(".n") {
-                            match NCompiler::compile(&raw_lines) {
-                                Ok(compiled) => ProgramInput::Source(compiled),
-                                Err(err) => {
-                                    eprintln!("Compilation failed: {}", err);
-                                    return;
-                                }
-                            }
-                        } else {
-                            ProgramInput::Source(raw_lines)
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("Failed to read file '{}': {}", path, e);
-                        return;
-                    }
-                }
-            }
+        bytes
+    } else if let Some(path) = file_path {
+        let extension = Path::new(&path).extension().and_then(|ext| ext.to_str()).unwrap_or("");
+        if !extension.eq_ignore_ascii_case("sc") && !extension.eq_ignore_ascii_case("o") {
+            eprintln!("Expected a precompiled .sc or SCBC .o file. Build source programs with SiliconCraft's scc.");
+            std::process::exit(2);
         }
+        file_bytes = fs::read(&path).unwrap_or_else(|error| {
+            eprintln!("Failed to read {path}: {error}");
+            std::process::exit(1);
+        });
+        &file_bytes
     } else {
-        eprintln!("Error: No program file or demo specified.");
+        eprintln!("Specify a precompiled program or --demo.");
         print_help();
-        return;
+        std::process::exit(2);
     };
 
     let mut cpu = VirtualCpu::default();
@@ -301,14 +224,9 @@ fn main() {
             std::process::exit(2);
         }
     }
-    match program {
-        ProgramInput::Source(lines) => cpu.burn_to_rom(&lines),
-        ProgramInput::Binary(bytes) => {
-            if let Err(error) = cpu.load_binary(&bytes) {
-                eprintln!("Could not load binary: {error}");
-                std::process::exit(1);
-            }
-        }
+    if let Err(error) = cpu.load_binary(program) {
+        eprintln!("Could not load precompiled binary: {error}");
+        std::process::exit(1);
     }
 
     if step_mode {
@@ -403,11 +321,7 @@ fn run_interactive_debugger(cpu: &mut VirtualCpu) {
     println!("[Interactive Debugger] Commands: (Enter)=Step, c=Continue, r=Registers, m <addr>=Memory, q=Quit");
 
     while cpu.state == State::Running || cpu.state == State::Paused {
-        let current_line = if cpu.pc < cpu.program.len() {
-            &cpu.program[cpu.pc]
-        } else {
-            "[END OF PROGRAM]"
-        };
+        let current_line = cpu.instruction_at(cpu.pc).unwrap_or("<end of program>");
 
         print!("[PC:{:04}] {:<35} | A:{:<5} B:{:<5} C:{:<5} D:{:<5} Z:{} S:{} > ",
             cpu.pc, current_line.trim(), cpu.reg_a, cpu.reg_b, cpu.reg_c, cpu.reg_d,

@@ -43,21 +43,9 @@ A high-performance, cycle-accurate standalone emulator and toolchain for the **S
   - Managed Guest Heap: `GALLOC size, base` (conservative mark-and-sweep allocator used by compiled N2 programs)
   - Audio Synthesizer: `APUSH`, `ABUFW`, `ACLR`, `ASTAT`, `ATONE`, `APLAY` (8000 Hz 8-bit unsigned PCM)
   - I/O & Timers: `OUT`, `OUTH`, `OUTC`, `CLS`, `SLEEP`, `TIME`, `RAND`, `INPAD`
-- **Integrated High-Level Toolchain & Multi-File Project Resolver**:
-  - **N2 Compiler** runs the compiler from the sibling SiliconCraft checkout and supports individual `.n2` files and N2 project directories.
-  - **N Compiler (`NCompiler`)**: Compiles `.n` source files, functions, variables, expressions, and inline `asm { ... }` blocks.
-  - **Assembly Resolver (`ProjectResolver`)**:
-    - Supports `.n`, `.asm`, `.s`, and `.S` files in mixed or pure projects.
-    - Resolves `import`, `.import`, `include`, `.include`, `#include` directives.
-    - Bidirectional interop: `.n` can import `.asm` subroutines, `.asm` can import `.asm` or `.n`.
-    - Automatically wraps imported assembly modules with `JMP _import_skip_X` to prevent execution fallthrough on machine startup.
-    - Produces a single assembled bytecode `.o` instruction stream.
-- **Static Assembler Directives**:
-  - `ORG <address>`: Align origin in RAM
-  - `DB <byte, ...>`: Define raw bytes or character strings
-  - `DW <word, ...>`: Define 16-bit words
-  - `DL <dword, ...>`: Define 32-bit dwords
-  - `INCBIN "<path>"`: Include external binary files into RAM
+- **Precompiled Programs** load from SiliconCraft `.sc` packages or raw SCBC
+  `.o` files built with the standalone `scc` compiler.
+
 - **Diagnostic & CLI Tools**:
   - Interactive single-stepping (`--step`) in terminal
   - Headless execution mode (`--headless`) for batch scripts and automated test environments
@@ -92,7 +80,7 @@ the window and framebuffer exports show the most recently presented frame.
 
 The build needs Rust, a C/C++ toolchain and CMake to build the bundled SDL3. On Linux, install the development packages for your SDL audio backend (such as ALSA or PipeWire) before building to enable sound output. The Vulkan window needs a desktop session and a Vulkan driver.
 
-N2 programs also need a Java 21 JDK with `java` and `javac` on your PATH or available under `JAVA_HOME`. Set `SILICONCRAFT_SOURCE` to the SiliconCraft checkout if it sits outside the default sibling directory.
+Building the bundled game renderer also requires a Java 21 JDK. Set `JAVA_HOME` or put the JDK tools on PATH.
 
 ```bash
 # Debug build & run tests
@@ -110,7 +98,7 @@ Binary is output to `target/release/siliconcraft-emulator`.
 ## Usage
 
 ```bash
-siliconcraft-emulator [OPTIONS] <file.sc | file.o | file.asm | file.n | file.n2 | project_dir>
+siliconcraft-emulator [OPTIONS] <file.sc | file.o>
 ```
 
 Run a program built with the standalone SiliconCraft compiler with
@@ -121,8 +109,8 @@ packages, and raw SCBC v1 `.o` files. These formats load without a compiler.
 ROMFS is mounted from the active package. `RFSCOUNT`, `RFSOPEN`, `RFSSIZE`,
 `RFSNAME` and `RFSREAD` enumerate and read its embedded assets. `GMATH` runs
 directly in the emulator. `GSPRITE`, `G2D`, `G3D` and `GFRAME` use the
-bundled SiliconCraft game renderer and require a Java 21 JDK (`JAVA_HOME`
-or `java` and `javac` on PATH). The first game instruction starts the
+bundled SiliconCraft game renderer and require Java 21 or later at runtime
+(`JAVA_HOME` or `java` on PATH). The first game instruction starts the
 renderer. Use `.sctex` textures and `.scmesh` meshes with ROMFS; SiliconCraft's
 FormatMaster converts image and OBJ sources into those formats. A positive
 FPS passed to `GFRAME BEGIN` paces the program after `GFRAME FLIP`. Game frames
@@ -130,7 +118,7 @@ are available in the window and via `--save-fb`.
 
 `SEXEC` also loads either binary format from the beginning of an attached
 drive image. For example, attach `program.o` with `--drive 1:program.o` and
-run an assembly loader containing `SEXEC 1`. Use a copy of the binary if the
+run a precompiled loader containing `SEXEC 1`. Use a copy of the binary if the
 guest will write to that drive.
 
 ### Options:
@@ -168,9 +156,10 @@ At 2 GiB, `SSIZE` returns the 32-bit bit pattern `0x80000000`, which appears as 
 siliconcraft-emulator --demo graphics
 ```
 
-### 2. Run a Multi-File N + Assembly Project
+### 2. Build a project with SiliconCraft and run the result
 ```bash
-siliconcraft-emulator path/to/my_project/
+scc build path/to/my_project -o game.sc
+siliconcraft-emulator game.sc
 ```
 
 ### 3. Run Fibonacci Demo in Headless Terminal Mode with Register Dump

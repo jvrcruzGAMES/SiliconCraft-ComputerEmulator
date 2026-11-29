@@ -1,8 +1,5 @@
-pub mod n_compiler;
-mod n2;
-pub mod project;
 pub mod instruction;
-pub mod assembler;
+mod operands;
 pub mod binary;
 mod romfs;
 mod game;
@@ -13,7 +10,7 @@ mod heap;
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use instruction::{CompiledInstruction, Opcode, Operand, Register};
-use assembler::Assembler;
+use operands::Operands;
 use crate::hardware::gpu::{Command as GpuCommand, Gpu};
 use crate::hardware::{AudioSubsystem, Framebuffer, Ram, StorageSubsystem};
 
@@ -122,15 +119,15 @@ pub struct VirtualCpu {
     pub audio: AudioSubsystem,
 
     pub rom: Vec<String>,
-    pub program: Vec<String>,
+    pub(crate) program: Vec<String>,
     binary_image: Option<binary::Image>,
     game_engine: Option<game::Engine>,
     frame_end: Option<Instant>,
     frame_wait: Option<Instant>,
     gpu_fence_pending: bool,
-    pub compiled_program: Vec<CompiledInstruction>,
-    pub labels: HashMap<String, usize>,
-    pub data_labels: HashMap<String, usize>,
+    compiled_program: Vec<CompiledInstruction>,
+    labels: HashMap<String, usize>,
+    data_labels: HashMap<String, usize>,
     pub supported_instructions: std::collections::HashSet<String>,
     start_time: Instant,
 }
@@ -197,7 +194,8 @@ impl VirtualCpu {
         }
     }
 
-    pub fn load_program(&mut self, source_lines: &[String]) {
+    #[cfg(test)]
+    pub(crate) fn load_program(&mut self, source_lines: &[String]) {
         self.rom = source_lines.to_vec();
         self.install_program(self.rom.clone(), None);
         self.power_on();
@@ -219,8 +217,11 @@ impl VirtualCpu {
         self.gpu_fence_pending = false;
         self.program = program;
         self.binary_image = image;
-        self.preprocess_labels();
-        self.compile_bytecode();
+        #[cfg(test)]
+        if self.binary_image.is_none() {
+            self.preprocess_labels();
+        }
+        self.prepare_instructions();
     }
 
     fn initialize_program_data(&mut self) {
@@ -233,18 +234,25 @@ impl VirtualCpu {
                     }
                 }
             }
-        } else {
-            Assembler::load_static_data(&self.program, &mut self.ram, &mut self.labels, &mut self.data_labels, None);
+        }
+        #[cfg(test)]
+        if self.binary_image.is_none() {
+            Operands::load_static_data(&self.program, &mut self.ram, &mut self.labels, &mut self.data_labels, None);
         }
     }
 
-    pub fn burn_to_rom<T: AsRef<str>>(&mut self, source_lines: &[T]) {
+    #[cfg(test)]
+    pub(crate) fn burn_to_rom<T: AsRef<str>>(&mut self, source_lines: &[T]) {
         let lines: Vec<String> = source_lines.iter().map(|s| s.as_ref().to_string()).collect();
         self.load_program(&lines);
     }
 
     pub fn is_code_burned_to_rom(&self) -> bool {
         !self.rom.is_empty()
+    }
+
+    pub fn instruction_at(&self, pc: usize) -> Option<&str> {
+        self.program.get(pc).map(String::as_str)
     }
 
     pub fn rom(&self) -> &[String] {
@@ -279,7 +287,8 @@ impl VirtualCpu {
         self.supported_instructions.contains(&name.to_uppercase())
     }
 
-    pub fn load_program_lines<T: AsRef<str>>(&mut self, source_lines: &[T]) -> Result<(), String> {
+    #[cfg(test)]
+    pub(crate) fn load_program_lines<T: AsRef<str>>(&mut self, source_lines: &[T]) -> Result<(), String> {
         let lines: Vec<String> = source_lines.iter().map(|s| s.as_ref().to_string()).collect();
         self.load_program(&lines);
         Ok(())
@@ -293,16 +302,17 @@ impl VirtualCpu {
         self.reg(r)
     }
 
-    pub fn preprocess_labels(&mut self) {
+    #[cfg(test)]
+    pub(crate) fn preprocess_labels(&mut self) {
         self.labels.clear();
         self.data_labels.clear();
 
         for (i, raw) in self.program.iter().enumerate() {
-            let clean = Assembler::strip_comments(raw).trim().to_string();
+            let clean = Operands::strip_comments(raw).trim().to_string();
             if clean.is_empty() {
                 continue;
             }
-            if let Some(colon) = Assembler::find_label_colon(&clean) {
+            if let Some(colon) = Operands::find_label_colon(&clean) {
                 let lbl = clean[..colon].trim().to_lowercase();
                 if !lbl.is_empty() {
                     self.labels.insert(lbl, i);
@@ -310,7 +320,7 @@ impl VirtualCpu {
             }
         }
 
-        Assembler::load_static_data(
+        Operands::load_static_data(
             &self.program,
             &mut self.ram,
             &mut self.labels,
@@ -319,7 +329,7 @@ impl VirtualCpu {
         );
     }
 
-    pub fn compile_bytecode(&mut self) {
+    pub(crate) fn prepare_instructions(&mut self) {
         let mut compiled = Vec::with_capacity(self.program.len());
         for (i, raw_line) in self.program.iter().enumerate() {
             compiled.push(self.compile_line(i, raw_line));
@@ -328,55 +338,37 @@ impl VirtualCpu {
     }
 
     fn compile_line(&self, _line_num: usize, raw_line: &str) -> CompiledInstruction {
-        let clean = Assembler::strip_comments(raw_line).trim().to_string();
-        if clean.is_empty() || clean.ends_with(':') {
-            return CompiledInstruction {
-                opcode: Opcode::NOP,
-                dest: Operand::None,
-                src: Operand::None,
-                target_pc: None,
-                raw_line: raw_line.to_string(),
-                raw_args: String::new(),
-            };
-        }
-
-        let mut rest = clean.as_str();
-        if let Some(colon) = Assembler::find_label_colon(&clean) {
-            rest = clean[colon + 1..].trim();
-            if rest.is_empty() {
-                return CompiledInstruction {
-                    opcode: Opcode::NOP,
-                    dest: Operand::None,
-                    src: Operand::None,
-                    target_pc: None,
-                    raw_line: raw_line.to_string(),
-                    raw_args: String::new(),
-                };
-            }
-        }
-
+        #[cfg(test)]
+        let cleaned = Operands::strip_comments(raw_line);
+        #[cfg(test)]
+        let rest = {
+            let text = cleaned.trim();
+            Operands::find_label_colon(text).map_or(text, |colon| text[colon + 1..].trim())
+        };
+        #[cfg(not(test))]
+        let rest = raw_line;
         let space_idx = rest.find(' ');
         let op_str = space_idx.map(|s| &rest[..s]).unwrap_or(rest).trim();
         let args = space_idx.map(|s| rest[s + 1..].trim()).unwrap_or("");
-        let opcode = Opcode::from_str(op_str);
+        let opcode = if rest.is_empty() { Opcode::NOP } else { Opcode::from_str(op_str) };
 
         let mut dest = Operand::None;
         let mut src = Operand::None;
         let mut target_pc = None;
 
         if opcode.is_jump() && !args.is_empty() {
-            if let Ok(imm) = Assembler::parse_literal(args, &self.labels) {
+            if let Ok(imm) = Operands::parse_literal(args, &self.labels) {
                 if imm >= 0 {
                     target_pc = Some(imm as usize);
                 }
             }
         } else if !args.is_empty() {
-            let parts = Assembler::split_args(args, 2);
+            let parts = Operands::split_args(args, 2);
             if !parts.is_empty() {
-                dest = Assembler::parse_operand(&parts[0], &self.labels);
+                dest = Operands::parse_operand(&parts[0], &self.labels);
             }
             if parts.len() >= 2 {
-                src = Assembler::parse_operand(&parts[1], &self.labels);
+                src = Operands::parse_operand(&parts[1], &self.labels);
             }
         }
 
@@ -739,7 +731,7 @@ impl VirtualCpu {
             };
         }
 
-        Assembler::parse_literal(t, &self.labels)
+        Operands::parse_literal(t, &self.labels)
     }
 
     pub fn set_destination(&mut self, dest: &str, val: i32) -> Result<(), String> {
@@ -788,7 +780,7 @@ impl VirtualCpu {
         if let Some(&pc) = self.labels.get(&lower) {
             return Ok(pc);
         }
-        if let Ok(imm) = Assembler::parse_literal(t, &self.labels) {
+        if let Ok(imm) = Operands::parse_literal(t, &self.labels) {
             return Ok(imm.max(0) as usize);
         }
         Err(format!("Jump target or label not found: {}", target))
@@ -897,7 +889,7 @@ impl VirtualCpu {
         }
 
         if self.compiled_program.len() != self.program.len() {
-            self.compile_bytecode();
+            self.prepare_instructions();
         }
 
         let line_num = self.pc;
@@ -998,7 +990,7 @@ impl VirtualCpu {
         };
         // NHTTP and NHTTP3 accept a trailing flag that selects a plain-text content type.
         let with_text_flag = matches!(opcode, Opcode::NHTTP | Opcode::NHTTP3)
-            && Assembler::split_args(args, usize::MAX).len() == count + 1;
+            && Operands::split_args(args, usize::MAX).len() == count + 1;
         let parts = instruction_args(args, count + usize::from(with_text_flag))?;
         if self.network_port.status() != 0 {
             return self.set_destination(&parts[0], 0);
@@ -1129,7 +1121,7 @@ impl VirtualCpu {
     }
 
     fn transfer_storage(&mut self, opcode: Opcode, args: &str) -> Result<(), String> {
-        let parts = Assembler::split_args(args, usize::MAX);
+        let parts = Operands::split_args(args, usize::MAX);
         let write = opcode == Opcode::SBLKW;
         let value = |index: usize| self.resolve_value(&parts[index]);
         let selected = self.storage.selected_drive();
@@ -1173,7 +1165,7 @@ impl VirtualCpu {
                 }
             }
             Opcode::GPUCIRC => {
-                let parts = Assembler::split_args(args, usize::MAX);
+                let parts = Operands::split_args(args, usize::MAX);
                 if !(4..=5).contains(&parts.len()) {
                     return Err("GPUCIRC requires cx, cy, radius, color [, filled]".into());
                 }
@@ -1212,7 +1204,7 @@ impl VirtualCpu {
     }
 
     fn exec_romfs(&mut self, opcode: Opcode, args: &str) -> Result<(), String> {
-        let parts = Assembler::split_args(args, usize::MAX);
+        let parts = Operands::split_args(args, usize::MAX);
         let arity = match opcode {
             Opcode::RFSCOUNT => 1..=1,
             Opcode::RFSOPEN | Opcode::RFSSIZE => 2..=2,
@@ -1297,7 +1289,7 @@ impl VirtualCpu {
             Opcode::GFRAME => &[1, 1, 5, 5, 5, 5, 0, 0, 0],
             _ => unreachable!(),
         };
-        let parts = Assembler::split_args(args, usize::MAX);
+        let parts = Operands::split_args(args, usize::MAX);
         if parts.len() < if opcode == Opcode::GMATH { 3 } else { 2 } {
             return Err(format!("{opcode:?} requires a destination and subcommand"));
         }
@@ -1424,7 +1416,7 @@ impl VirtualCpu {
                         }
                     }
                     _ => {
-                        let parts = Assembler::split_args(&ci.raw_args, 2);
+                        let parts = Operands::split_args(&ci.raw_args, 2);
                         if parts.len() != 2 {
                             return Err("MOV requires dest, src".to_string());
                         }
@@ -1447,13 +1439,13 @@ impl VirtualCpu {
                         }
                     }
                     _ => {
-                        let parts = Assembler::split_args(&ci.raw_args, 2);
+                        let parts = Operands::split_args(&ci.raw_args, 2);
                         self.set_destination(&parts[0], val)
                     }
                 }
             }
             Opcode::ADD => {
-                let parts = Assembler::split_args(&ci.raw_args, 2);
+                let parts = Operands::split_args(&ci.raw_args, 2);
                 if parts.len() != 2 {
                     return Err("ADD requires dest, src".to_string());
                 }
@@ -1465,7 +1457,7 @@ impl VirtualCpu {
                 Ok(())
             }
             Opcode::SUB => {
-                let parts = Assembler::split_args(&ci.raw_args, 2);
+                let parts = Operands::split_args(&ci.raw_args, 2);
                 if parts.len() != 2 {
                     return Err("SUB requires dest, src".to_string());
                 }
@@ -1477,7 +1469,7 @@ impl VirtualCpu {
                 Ok(())
             }
             Opcode::MUL => {
-                let parts = Assembler::split_args(&ci.raw_args, 2);
+                let parts = Operands::split_args(&ci.raw_args, 2);
                 if parts.len() != 2 {
                     return Err("MUL requires dest, src".to_string());
                 }
@@ -1489,7 +1481,7 @@ impl VirtualCpu {
                 Ok(())
             }
             Opcode::DIV => {
-                let parts = Assembler::split_args(&ci.raw_args, 2);
+                let parts = Operands::split_args(&ci.raw_args, 2);
                 if parts.len() != 2 {
                     return Err("DIV requires dest, src".to_string());
                 }
@@ -1504,7 +1496,7 @@ impl VirtualCpu {
                 Ok(())
             }
             Opcode::MOD => {
-                let parts = Assembler::split_args(&ci.raw_args, 2);
+                let parts = Operands::split_args(&ci.raw_args, 2);
                 if parts.len() != 2 {
                     return Err("MOD requires dest, src".to_string());
                 }
@@ -1535,7 +1527,7 @@ impl VirtualCpu {
                 Ok(())
             }
             Opcode::CMP => {
-                let parts = Assembler::split_args(&ci.raw_args, 2);
+                let parts = Operands::split_args(&ci.raw_args, 2);
                 if parts.len() != 2 {
                     return Err("CMP requires dest, src".to_string());
                 }
@@ -1546,7 +1538,7 @@ impl VirtualCpu {
                 Ok(())
             }
             Opcode::AND => {
-                let parts = Assembler::split_args(&ci.raw_args, 2);
+                let parts = Operands::split_args(&ci.raw_args, 2);
                 if parts.len() != 2 { return Err("AND requires dest, src".to_string()); }
                 let a = self.resolve_value(&parts[0])?;
                 let b = self.resolve_value(&parts[1])?;
@@ -1556,7 +1548,7 @@ impl VirtualCpu {
                 Ok(())
             }
             Opcode::OR => {
-                let parts = Assembler::split_args(&ci.raw_args, 2);
+                let parts = Operands::split_args(&ci.raw_args, 2);
                 if parts.len() != 2 { return Err("OR requires dest, src".to_string()); }
                 let a = self.resolve_value(&parts[0])?;
                 let b = self.resolve_value(&parts[1])?;
@@ -1566,7 +1558,7 @@ impl VirtualCpu {
                 Ok(())
             }
             Opcode::XOR => {
-                let parts = Assembler::split_args(&ci.raw_args, 2);
+                let parts = Operands::split_args(&ci.raw_args, 2);
                 if parts.len() != 2 { return Err("XOR requires dest, src".to_string()); }
                 let a = self.resolve_value(&parts[0])?;
                 let b = self.resolve_value(&parts[1])?;
@@ -1584,7 +1576,7 @@ impl VirtualCpu {
                 Ok(())
             }
             Opcode::SHL => {
-                let parts = Assembler::split_args(&ci.raw_args, 2);
+                let parts = Operands::split_args(&ci.raw_args, 2);
                 if parts.len() != 2 { return Err("SHL requires dest, count".to_string()); }
                 let a = self.resolve_value(&parts[0])?;
                 let shift = self.resolve_value(&parts[1])?;
@@ -1594,7 +1586,7 @@ impl VirtualCpu {
                 Ok(())
             }
             Opcode::SHR => {
-                let parts = Assembler::split_args(&ci.raw_args, 2);
+                let parts = Operands::split_args(&ci.raw_args, 2);
                 if parts.len() != 2 { return Err("SHR requires dest, count".to_string()); }
                 let a = self.resolve_value(&parts[0])?;
                 let shift = self.resolve_value(&parts[1])?;
@@ -1666,7 +1658,7 @@ impl VirtualCpu {
                 Ok(())
             }
             Opcode::IVEC => {
-                let parts = Assembler::split_args(&ci.raw_args, 2);
+                let parts = Operands::split_args(&ci.raw_args, 2);
                 if parts.len() != 2 {
                     return Err("IVEC requires vector, handler".to_string());
                 }
@@ -1763,7 +1755,7 @@ impl VirtualCpu {
                 self.set_destination(&ci.raw_args, now)
             }
             Opcode::RAND => {
-                let parts = Assembler::split_args(&ci.raw_args, 2);
+                let parts = Operands::split_args(&ci.raw_args, 2);
                 let max = if parts.len() >= 2 {
                     self.resolve_value(&parts[1])?.max(1)
                 } else {
@@ -1774,7 +1766,7 @@ impl VirtualCpu {
                 self.set_destination(dest, r)
             }
             Opcode::INPAD => {
-                let parts = Assembler::split_args(&ci.raw_args, 2);
+                let parts = Operands::split_args(&ci.raw_args, 2);
                 let dest = parts.first().ok_or("INPAD requires a destination")?;
                 let port = parts.get(1).map_or(Ok(0), |port| self.resolve_value(port))?;
                 let value = match port {
@@ -1833,7 +1825,7 @@ impl VirtualCpu {
                 Ok(())
             }
             Opcode::SSIZE => {
-                let parts = Assembler::split_args(&ci.raw_args, 2);
+                let parts = Operands::split_args(&ci.raw_args, 2);
                 let drive = if parts.len() >= 2 {
                     self.resolve_value(&parts[1])? as usize
                 } else {
@@ -1847,7 +1839,7 @@ impl VirtualCpu {
                 Ok(())
             }
             Opcode::SREAD => {
-                let parts = Assembler::split_args(&ci.raw_args, 3);
+                let parts = Operands::split_args(&ci.raw_args, 3);
                 let (dest, drive, addr) = if parts.len() >= 3 {
                     (&parts[0], self.resolve_value(&parts[1])? as usize, self.resolve_value(&parts[2])? as usize)
                 } else if parts.len() == 2 {
@@ -1861,7 +1853,7 @@ impl VirtualCpu {
                 self.set_destination(dest, value)
             }
             Opcode::SWRITE => {
-                let parts = Assembler::split_args(&ci.raw_args, 3);
+                let parts = Operands::split_args(&ci.raw_args, 3);
                 let (drive, addr, val) = if parts.len() >= 3 {
                     (self.resolve_value(&parts[0])? as usize, self.resolve_value(&parts[1])? as usize, self.resolve_value(&parts[2])?)
                 } else if parts.len() == 2 {
@@ -1902,22 +1894,13 @@ impl VirtualCpu {
                 if drive >= crate::hardware::storage::MAX_DRIVES {
                     return Err(format!("Drive index {drive} out of bounds"));
                 }
-                let (program, image) = if let Some(program) = self.storage.get_drive_program(drive) {
-                    (program.clone(), None)
-                } else if let Some(bytes) = self.storage.read_program_binary(drive)? {
-                    let (program, image) = binary::Image::decode(&bytes)?;
-                    (program, Some(image))
-                } else {
-                    let program = self.storage.read_program_text(drive)
-                        .ok_or_else(|| format!("No executable program found on drive {drive}"))?;
-                    (program, None)
-                };
+                let bytes = self.storage.read_program_binary(drive)?
+                    .ok_or_else(|| format!("No precompiled program found on drive {drive}"))?;
+                let (program, image) = binary::Image::decode(&bytes)?;
                 self.network_port.reset();
                 self.peripheral_bus.reset();
-                self.install_program(program, image);
-                if self.binary_image.is_some() {
-                    self.initialize_program_data();
-                }
+                self.install_program(program, Some(image));
+                self.initialize_program_data();
                 self.call_stack.clear();
                 self.pc = 0;
                 self.storage.select_drive(drive)?;
@@ -1936,7 +1919,7 @@ impl VirtualCpu {
                 Ok(())
             }
             Opcode::GFXSTAT => {
-                let parts = Assembler::split_args(&ci.raw_args, usize::MAX);
+                let parts = Operands::split_args(&ci.raw_args, usize::MAX);
                 let (dest, query) = match parts.as_slice() {
                     [dest] => (dest, 0),
                     [dest, query] => (dest, self.resolve_value(query)?),
@@ -1958,7 +1941,7 @@ impl VirtualCpu {
                 Ok(())
             }
             Opcode::FBSET => {
-                let parts = Assembler::split_args(&ci.raw_args, 3);
+                let parts = Operands::split_args(&ci.raw_args, 3);
                 if parts.len() != 3 { return Err("FBSET requires x, y, color".to_string()); }
                 let x = self.resolve_value(&parts[0])?;
                 let y = self.resolve_value(&parts[1])?;
@@ -1971,7 +1954,7 @@ impl VirtualCpu {
                 Ok(())
             }
             Opcode::FBGET => {
-                let parts = Assembler::split_args(&ci.raw_args, 3);
+                let parts = Operands::split_args(&ci.raw_args, 3);
                 if parts.len() != 3 { return Err("FBGET requires dest, x, y".to_string()); }
                 let x = self.resolve_value(&parts[1])?;
                 let y = self.resolve_value(&parts[2])?;
@@ -1996,7 +1979,7 @@ impl VirtualCpu {
                 Ok(())
             }
             Opcode::FBRECT => {
-                let parts = Assembler::split_args(&ci.raw_args, 5);
+                let parts = Operands::split_args(&ci.raw_args, 5);
                 if parts.len() != 5 { return Err("FBRECT requires x, y, w, h, color".to_string()); }
                 let x = self.resolve_value(&parts[0])?;
                 let y = self.resolve_value(&parts[1])?;
@@ -2011,7 +1994,7 @@ impl VirtualCpu {
                 Ok(())
             }
             Opcode::FBLINE => {
-                let parts = Assembler::split_args(&ci.raw_args, 5);
+                let parts = Operands::split_args(&ci.raw_args, 5);
                 if parts.len() != 5 { return Err("FBLINE requires x1, y1, x2, y2, color".to_string()); }
                 let x0 = self.resolve_value(&parts[0])?;
                 let y0 = self.resolve_value(&parts[1])?;
@@ -2026,7 +2009,7 @@ impl VirtualCpu {
                 Ok(())
             }
             Opcode::FBLIT => {
-                let parts = Assembler::split_args(&ci.raw_args, 5);
+                let parts = Operands::split_args(&ci.raw_args, 5);
                 if parts.len() != 5 { return Err("FBLIT requires x, y, ram_src, w, h".to_string()); }
                 let x = self.resolve_value(&parts[0])?;
                 let y = self.resolve_value(&parts[1])?;
@@ -2057,7 +2040,7 @@ impl VirtualCpu {
                 Ok(())
             }
             Opcode::ABUFW => {
-                let parts = Assembler::split_args(&ci.raw_args, 2);
+                let parts = Operands::split_args(&ci.raw_args, 2);
                 if parts.len() != 2 { return Err("ABUFW requires ram_src, count".to_string()); }
                 let ram_src = i64::from(self.resolve_value(&parts[0])?);
                 let count = i64::from(self.resolve_value(&parts[1])?);
@@ -2077,7 +2060,7 @@ impl VirtualCpu {
                 self.set_destination(&ci.raw_args, count)
             }
             Opcode::ATONE => {
-                let parts = Assembler::split_args(&ci.raw_args, 2);
+                let parts = Operands::split_args(&ci.raw_args, 2);
                 if parts.len() != 2 { return Err("ATONE requires freq, duration_ms".to_string()); }
                 let freq = self.resolve_value(&parts[0])?;
                 let duration = self.resolve_value(&parts[1])?;
@@ -2142,7 +2125,7 @@ impl VirtualCpu {
         if let Some(text) = output.literal {
             self.line_buffer.push_str(&text);
         } else if !ci.raw_args.is_empty() {
-            let operand = Assembler::split_args(&ci.raw_args, 2);
+            let operand = Operands::split_args(&ci.raw_args, 2);
             let value = self.resolve_value(&operand[0])?;
             if ci.opcode == Opcode::OUTH {
                 self.line_buffer.push_str(&format!("0x{value:X}"));
@@ -2161,7 +2144,7 @@ impl VirtualCpu {
         let mut newline = true;
         let mut val_part = trimmed;
 
-        let parts = Assembler::split_args(trimmed, 2);
+        let parts = Operands::split_args(trimmed, 2);
         if parts.len() == 2 {
             val_part = parts[0].trim();
             let flag = parts[1].trim().to_lowercase();
@@ -2294,7 +2277,7 @@ impl VirtualCpu {
 
 
 fn instruction_args(args: &str, expected: usize) -> Result<Vec<String>, String> {
-    let parts = Assembler::split_args(args, usize::MAX);
+    let parts = Operands::split_args(args, usize::MAX);
     if parts.len() != expected || parts.iter().any(String::is_empty) {
         return Err(format!("Expected {expected} instruction operands"));
     }

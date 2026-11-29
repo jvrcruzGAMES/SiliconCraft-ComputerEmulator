@@ -1,12 +1,16 @@
 use std::collections::HashMap;
+#[cfg(test)]
 use std::fs;
+#[cfg(test)]
 use std::path::Path;
 use super::instruction::{Operand, Register};
+#[cfg(test)]
 use crate::hardware::Ram;
 
-pub struct Assembler;
+pub(super) struct Operands;
 
-impl Assembler {
+impl Operands {
+    #[cfg(test)]
     pub fn find_label_colon(line: &str) -> Option<usize> {
         let colon = line.find(':')?;
         let space = line.find(' ');
@@ -30,6 +34,7 @@ impl Assembler {
         Some(colon)
     }
 
+    #[cfg(test)]
     pub fn strip_comments(raw: &str) -> String {
         let mut in_quotes = false;
         let mut quote_char = ' ';
@@ -164,6 +169,7 @@ impl Assembler {
         Operand::Dynamic(t.to_string())
     }
 
+    #[cfg(test)]
     pub fn load_static_data(
         lines: &[String],
         ram: &mut Ram,

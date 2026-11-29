@@ -98,7 +98,6 @@ pub struct StorageSubsystem {
     drives: [DriveData; MAX_DRIVES],
     capacities: [usize; MAX_DRIVES],
     drive_types: [DriveType; MAX_DRIVES],
-    drive_programs: [Vec<String>; MAX_DRIVES],
     selected_drive: usize,
 }
 
@@ -106,7 +105,6 @@ impl StorageSubsystem {
     pub const DEFAULT_DRIVE_CAPACITY: usize = DEFAULT_DRIVE_CAPACITY;
 
     pub fn new() -> Self {
-        const EMPTY_PROG: Vec<String> = Vec::new();
         Self {
             drives: std::array::from_fn(|_| DriveData::empty()),
             capacities: [
@@ -122,7 +120,6 @@ impl StorageSubsystem {
                 DriveType::Nvme,
                 DriveType::None,
             ],
-            drive_programs: [EMPTY_PROG; MAX_DRIVES],
             selected_drive: 0,
         }
     }
@@ -181,20 +178,6 @@ impl StorageSubsystem {
         Ok(())
     }
 
-    pub fn set_drive_program(&mut self, drive: usize, program: Vec<String>) {
-        if drive < MAX_DRIVES {
-            self.drive_programs[drive] = program;
-        }
-    }
-
-    pub fn get_drive_program(&self, drive: usize) -> Option<&Vec<String>> {
-        if drive < MAX_DRIVES && !self.drive_programs[drive].is_empty() {
-            Some(&self.drive_programs[drive])
-        } else {
-            None
-        }
-    }
-
     pub(crate) fn read_program_binary(&self, drive: usize) -> Result<Option<Vec<u8>>, String> {
         let capacity = self.capacity(drive);
         if capacity < 4 {
@@ -208,22 +191,6 @@ impl StorageSubsystem {
         let mut bytes = vec![0; capacity.min(16 * 1024 * 1024)];
         self.drives[drive].read(0, &mut bytes).map_err(|error| error.to_string())?;
         Ok(Some(bytes))
-    }
-
-    pub(crate) fn read_program_text(&self, drive: usize) -> Option<Vec<String>> {
-        let length = self.capacity(drive).min(4 * 1024 * 1024);
-        if length == 0 {
-            return None;
-        }
-        let mut bytes = vec![0; length];
-        self.drives[drive].read(0, &mut bytes).ok()?;
-        let length = bytes
-            .iter()
-            .position(|&byte| byte == 0)
-            .unwrap_or(bytes.len());
-        let program = String::from_utf8_lossy(&bytes[..length]);
-        let program = program.trim();
-        (!program.is_empty()).then(|| program.lines().map(str::to_owned).collect())
     }
 
     pub fn selected_drive(&self) -> usize {
